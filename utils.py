@@ -303,6 +303,9 @@ def postprocess_reviews(df):
     if 'business indicator' in df.columns:
         df['sampling'] = df['business indicator'].apply(lambda x: 1 if 'Sampling Rate' in str(x) else 0)
     
+    # Convertir les Brands en majuscules
+    df['brand'] = df['brand'].str.upper()
+    
     # Supprimer les colonnes inutiles
     df = df.drop(columns=['content origin'], errors='ignore')
     
