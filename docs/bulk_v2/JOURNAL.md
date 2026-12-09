@@ -726,3 +726,21 @@ Pendant la validation, le Monitor n'affichait qu'un message au début et un à l
 Les durées mesurées sur le prochain gros export remplaceront les estimations (25 à 50 min après le CSV pour
 916 000 mentions). Tests : `tests/test_progress.py` et l'ordre des messages dans une vraie validation.
 `pytest` : **330 réussis**.
+
+### Résultat (09/12/2026) : premier export de plus de 900 000 mentions validé
+`exp_20261209T162411Z_2063f8dd` — **Terminé (COMPLETED)**, validation du 09/12/2026 à 19:53:53 UTC.
+- Annoncées 916 761 · reçues 916 761 · uniques 916 761 · doublons 0 · rejetées 0 ; `/metrics` identique au début et à
+  la fin. Tous les contrôles réussis : intégrité et conservation des 37 lots relus ligne à ligne, CSV relu et comparé
+  cellule par cellule, cohérence des lots, du CSV, de l'Excel et du fichier plat.
+- Fichiers : 37 lots JSONL, CSV complet 597 Mo, Excel (916 761 lignes, sous la limite de 1 048 575), fichier plat,
+  manifeste, ZIP 307 Mo.
+
+**Premières durées réelles à ce volume** (heures d'arrivée dans Storage, heure de Paris) :
+| Étape | Durée |
+|---|---|
+| CSV complet (20:21:54) → Excel (20:36:20) : écriture et envoi de l'Excel | ≈ 14 min 30 s |
+| Excel → ZIP (20:55:47) : fichier plat, relecture et contrôles, manifeste, ZIP | ≈ 19 min 30 s |
+
+Bilan de la journée : deux blocages de Storage (limite de taille, puis refus de réécrire après interruption)
+contournés à la main, et corrigés durablement dans la pull request #7 (nettoyage automatique, messages clairs, suivi
+détaillé de la fabrication).
