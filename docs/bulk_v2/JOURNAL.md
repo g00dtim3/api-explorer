@@ -712,3 +712,17 @@ Export `exp_20261209T162411Z_2063f8dd` (≈ 916 000 mentions, 37 lots, CSV compl
 - 916 000 mentions : au-delà des 500 000 visés. L'Excel reste sous la limite de 1 048 575 lignes ; au-delà, il n'est
   pas produit, et la raison figure dans le manifeste.
 - Limite de taille de Storage : 10 Go (réglage de l'utilisateur du 09/12/2026), le bucket sans limite propre.
+
+### Ajout (09/12/2026) : suivi de la fabrication des téléchargements
+Pendant la validation, le Monitor n'affichait qu'un message au début et un à la fin de l'envoi des fichiers. Désormais
+(`bulk_export/progress.py`), le journal de l'export indique, au fil de l'eau :
+- chaque étape d'écriture avec sa **durée réelle** (lots JSONL, CSV complet, Excel, fichier plat, ZIP) ;
+- chaque envoi dans Storage avec sa **taille et sa durée** (« Lot 12 / 37 envoyé (16 Mo, 4 s) », « CSV complet envoyé
+  (597 Mo, 2 min 10 s) ») ;
+- l'avancement des longues lectures toutes les 100 000 mentions (« Excel (lecture 2) : 400 000 / 916 000 mentions ») ;
+  l'Excel et le fichier plat lisent les mentions deux fois (colonnes, puis écriture) ;
+- la relecture lot par lot pour les contrôles, puis la **durée totale de la validation**.
+
+Les durées mesurées sur le prochain gros export remplaceront les estimations (25 à 50 min après le CSV pour
+916 000 mentions). Tests : `tests/test_progress.py` et l'ordre des messages dans une vraie validation.
+`pytest` : **330 réussis**.

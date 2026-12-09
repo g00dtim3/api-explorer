@@ -314,3 +314,18 @@ def test_validation_relancee_apres_interruption_sans_suppression_manuelle(pg_con
     assert (root / export_id / "batches" / "batch_0001.jsonl.gz").exists()  # lots laissés par la 1re tentative
     again = run_finalize(pg_conn, export_id, NoOverwriteStorage(root), FakePagedServer(pages))
     assert again.passed and ss.get_export(pg_conn, export_id)["status"] == "COMPLETED"
+
+
+def test_suivi_de_la_fabrication_dans_le_journal(pg_conn, connect, tmp_path):
+    pages = fake_pages(total=8)
+    export_id = collect(pg_conn, connect, pages)
+    run_finalize(pg_conn, export_id, LocalStorage(tmp_path / "s"), FakePagedServer(pages))
+    log = [e["message"] for e in reversed(ss.list_events(pg_conn, export_id, limit=500))]
+    log = log[log.index("Validation : fabrication des fichiers et contrôles…"):]
+    attendus = ["Lots JSONL : écriture…", "Lot 1 / 1 envoyé", "CSV complet : écriture…", "CSV complet envoyé",
+                "Excel : écriture…", "Excel envoyé", "Fichier plat : écriture…", "Fichier plat envoyé",
+                "Relecture des lots dans Storage", "Relecture : lot 1 / 1.", "Relecture du CSV complet…",
+                "Relecture de l'Excel…", "Relecture du fichier plat…", "Manifeste envoyé", "Archive ZIP : écriture…",
+                "Archive ZIP envoyé", "Durée totale de la validation", "Validation réussie"]
+    positions = [next(i for i, m in enumerate(log) if m.startswith(a)) for a in attendus]
+    assert positions == sorted(positions), log

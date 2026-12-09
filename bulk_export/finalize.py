@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +24,7 @@ from bulk_export.api_adapter import PaginationAdapter
 from bulk_export.api_http import ApiError
 from bulk_export.logging_utils import get_logger, mask
 from bulk_export.models import ExportStatus as S
+from bulk_export.progress import Progress, _duration
 from bulk_export.storage import Storage, StorageError
 
 logger = get_logger(__name__)
@@ -51,8 +53,10 @@ def finalize(conn, export_id: str, storage: Storage, adapter: PaginationAdapter,
     try:
         # Fichiers laissés par une validation précédente (même interrompue) : supprimés d'abord, sinon Storage
         # refuse de les réécrire (409). Ce sont nos fichiers dérivés : les mentions restent en base.
+        prog = Progress(lambda message: ss.add_event(conn, export_id, "INFO", message))
+        started = time.monotonic()
         _remove_previous_outputs(conn, export_id, storage, row["unique_count"], config.batch_size)
-        built = downloads.build_and_upload_data_files(conn, export_id, config, storage, workdir)
+        built = downloads.build_and_upload_data_files(conn, export_id, config, storage, workdir, prog)
         ss.replace_files(conn, export_id, built.files, kinds=FINAL_KINDS)
         ss.add_event(conn, export_id, "INFO", f"{len(built.files)} fichier(s) envoyé(s) dans Storage. Relecture…")
 
@@ -62,7 +66,7 @@ def finalize(conn, export_id: str, storage: Storage, adapter: PaginationAdapter,
             expected_now, metrics_error = None, str(exc)
         row = ss.get_export(conn, export_id)
         checks, final = validation.run_checks(conn, row, config, storage, built.files, expected_now=expected_now,
-                                              metrics_error=metrics_error, local_csv=built.csv_file)
+                                              metrics_error=metrics_error, local_csv=built.csv_file, progress=prog)
         content_bytes = sum(f.content_bytes or 0 for f in built.files if f.kind == "batch_jsonl")
         result = {
             "passed": final == S.COMPLETED.value, "final_status": final, "rule": "A",
@@ -73,7 +77,7 @@ def finalize(conn, export_id: str, storage: Storage, adapter: PaginationAdapter,
         }
         manifest = downloads.build_manifest(row, config, built.files, ss.list_duplicates(conn, export_id),
                                             ss.count_conflicts(conn, export_id, "collision"), result, final)
-        extra = downloads.upload_manifest_and_zip(export_id, config, storage, workdir, manifest, built)
+        extra = downloads.upload_manifest_and_zip(export_id, config, storage, workdir, manifest, built, prog)
         _verify_uploaded(storage, extra)
         ss.replace_files(conn, export_id, built.files + extra, kinds=FINAL_KINDS)
         ss.set_validation(conn, export_id, result)
@@ -81,6 +85,7 @@ def finalize(conn, export_id: str, storage: Storage, adapter: PaginationAdapter,
         if check_lease is not None and not check_lease():
             raise ss.LeaseLostError("Bail perdu pendant la validation.")
         ss.set_status(conn, export_id, final)
+        prog.info(f"Durée totale de la validation : {_duration(time.monotonic() - started)}.")
         failed = [c.name for c in checks if c.ok is False]
         if final == S.COMPLETED.value:
             ss.add_event(conn, export_id, "INFO", "Validation réussie : export COMPLETED.")

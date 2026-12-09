@@ -68,13 +68,16 @@ def _gz_lines(chunks: Iterator[bytes], digest) -> Iterator[bytes]:
 
 
 def check_batches(conn, export_id: str, storage: Storage, files: list[ss.FileRecord],
-                  config: ExportConfig) -> tuple[list[Check], int]:
+                  config: ExportConfig, progress=None) -> tuple[list[Check], int]:
     """Relit chaque lot depuis Storage, ligne par ligne, en parallèle des mentions en base (ordre ``seq``)."""
     exclude = tuple(config.fingerprint.get("raw_hash_exclude", ("id",)))
     db_rows = ss.iter_mentions(conn, export_id)
     integrity, conservation = [], []
     total = 0
-    for f in sorted((f for f in files if f.kind == "batch_jsonl"), key=lambda f: f.path):
+    batch_files = sorted((f for f in files if f.kind == "batch_jsonl"), key=lambda f: f.path)
+    for position, f in enumerate(batch_files, start=1):
+        if progress is not None:
+            progress.info(f"Relecture : lot {position} / {len(batch_files)}.")
         file_digest, content_digest = hashlib.sha256(), hashlib.sha256()
         lines = 0
         try:
@@ -162,7 +165,11 @@ def _integrity(storage: Storage, f: ss.FileRecord, name: str) -> Check:
 
 
 def run_checks(conn, row: dict[str, Any], config: ExportConfig, storage: Storage, files: list[ss.FileRecord],
-               *, expected_now: int | None, metrics_error: str | None, local_csv: Path | None) -> tuple[list[Check], str]:
+               *, expected_now: int | None, metrics_error: str | None, local_csv: Path | None,
+               progress=None) -> tuple[list[Check], str]:
+    from bulk_export.progress import Progress
+
+    prog = progress or Progress()
     export_id = row["export_id"]
     expected, unique = row["expected_count"], row["unique_count"]
     dup, rej, retrieved = row["duplicate_count"], row["error_count"], row["retrieved_count"]
@@ -192,20 +199,24 @@ def run_checks(conn, row: dict[str, Any], config: ExportConfig, storage: Storage
                                " Jeu de données modifié pendant l'export : complétude non démontrable."),
                             INCOMPLETE))
 
-    batch_checks, lines = check_batches(conn, export_id, storage, files, config)
+    with prog.step("Relecture des lots dans Storage et comparaison avec la base"):
+        batch_checks, lines = check_batches(conn, export_id, storage, files, config, prog)
     checks += batch_checks
     recorded = sum(f.rows_count or 0 for f in files if f.kind == "batch_jsonl")
     checks.append(Check("Cohérence des lots", lines == unique == recorded,
                         f"Lignes relues {lines} · uniques {unique} · lignes enregistrées {recorded}.", FAILED))
     for f in files:
         if f.kind == "csv_complete":
-            checks += check_csv(conn, export_id, storage, f, local_csv)
+            with prog.step("Relecture du CSV complet"):
+                checks += check_csv(conn, export_id, storage, f, local_csv)
             checks.append(Check("Cohérence du CSV", f.rows_count == unique,
                                 f"Lignes du CSV {f.rows_count} · uniques {unique}.", FAILED))
     for f in files:
         if f.kind in ("xlsx", "csv_plat"):
             label = "Excel" if f.kind == "xlsx" else "fichier plat"
-            checks.append(_integrity(storage, f, f"Intégrité de l'{label}" if f.kind == "xlsx" else f"Intégrité du {label}"))
+            with prog.step(f"Relecture de l'{label}" if f.kind == "xlsx" else f"Relecture du {label}"):
+                checks.append(_integrity(storage, f, f"Intégrité de l'{label}" if f.kind == "xlsx"
+                                         else f"Intégrité du {label}"))
             checks.append(Check(f"Cohérence de l'{label}" if f.kind == "xlsx" else f"Cohérence du {label}",
                                 f.rows_count == unique, f"Lignes {f.rows_count} · uniques {unique}.", FAILED))
     checks.append(Check("Avis jumeaux", None,

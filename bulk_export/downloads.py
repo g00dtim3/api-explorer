@@ -209,29 +209,40 @@ class BuiltOutputs:
 
 
 def build_and_upload_data_files(conn, export_id: str, config: ExportConfig, storage: Storage,
-                                workdir: Path) -> BuiltOutputs:
-    """Lots (toujours : c'est la référence brute) et CSV (si demandé), envoyés dans Storage."""
+                                workdir: Path, progress=None) -> BuiltOutputs:
+    """Lots (toujours : c'est la référence brute) et CSV (si demandé), envoyés dans Storage.
+    ``progress`` (bulk_export.progress.Progress) : étapes et durées écrites dans le journal de l'export."""
+    from bulk_export.progress import Progress
+
+    prog = progress or Progress()
+    total = ss.get_export(conn, export_id)["unique_count"]
+
+    def mentions():
+        return ss.iter_mentions(conn, export_id)
+
     records: list[ss.FileRecord] = []
-    batches = write_batches(ss.iter_mentions(conn, export_id), config.batch_size, workdir)
+    with prog.step("Lots JSONL : écriture"):
+        batches = write_batches(prog.counting(mentions, "Lots JSONL", total)(), config.batch_size, workdir)
     for path, batch in batches:
         remote = batch_path(export_id, batch.index)
-        size = storage.upload_file(path, remote, "application/gzip")
+        size = prog.upload(storage, path, remote, "application/gzip", f"Lot {batch.index} / {len(batches)}")
         records.append(ss.FileRecord(remote, "batch_jsonl", batch.rows, sha256_file(path), size,
                                      batch.content.hexdigest(), batch.content_bytes))
     csv_file, header = None, []
     if "csv" in config.output_formats:
         csv_file = workdir / "export_complete.csv"
-        rows, header = write_csv(lambda: ss.iter_mentions(conn, export_id), csv_file)
+        with prog.step("CSV complet : écriture"):
+            rows, header = write_csv(prog.counting(mentions, "CSV complet", total), csv_file)
         remote = csv_path(export_id)
-        size = storage.upload_file(csv_file, remote, "text/csv; charset=utf-8")
+        size = prog.upload(storage, csv_file, remote, "text/csv; charset=utf-8", "CSV complet")
         records.append(ss.FileRecord(remote, "csv_complete", rows, sha256_file(csv_file), size))
-    notes = _build_derived(conn, export_id, config, storage, workdir, records, header)
+    notes = _build_derived(conn, export_id, config, storage, workdir, records, header, prog, total)
     return BuiltOutputs(records, batches, csv_file, header, notes)
 
 
 def _build_derived(conn, export_id: str, config: ExportConfig, storage: Storage, workdir: Path,
-                   records: list[ss.FileRecord], header: list[str]) -> dict:
-    """Formats dérivés demandés : Excel (mêmes colonnes que le CSV complet) et fichier plat."""
+                   records: list[ss.FileRecord], header: list[str], prog, total: int) -> dict:
+    """Formats dérivés demandés : Excel et fichier plat (tous deux au format plat)."""
     from bulk_export import derived
 
     notes: dict = {}
@@ -240,24 +251,26 @@ def _build_derived(conn, export_id: str, config: ExportConfig, storage: Storage,
         return ss.iter_mentions(conn, export_id)
 
     if "xlsx" in config.output_formats:
-        total = sum(f.rows_count or 0 for f in records if f.kind == "batch_jsonl")
         dest = workdir / "export_complete.xlsx"
         try:
-            stats = derived.write_excel(mentions, dest, total)
+            with prog.step("Excel : écriture"):
+                stats = derived.write_excel(prog.counting(mentions, "Excel", total), dest, total)
         except derived.ExcelTooLarge as exc:
             notes["xlsx"] = {"produced": False, "reason": str(exc)}
+            prog.info(f"Excel non produit : {exc}")
         else:
             remote = xlsx_path(export_id)
-            size = storage.upload_file(
-                dest, remote, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            size = prog.upload(storage, dest, remote,
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Excel")
             records.append(ss.FileRecord(remote, "xlsx", stats.rows, sha256_file(dest), size))
             notes["xlsx"] = {"produced": True, **stats.as_dict()}
             os.remove(dest)
     if "plat" in config.output_formats:
         dest = workdir / "export_plat.csv"
-        rows = derived.write_plat(mentions, dest)
+        with prog.step("Fichier plat : écriture"):
+            rows = derived.write_plat(prog.counting(mentions, "Fichier plat", total), dest)
         remote = plat_path(export_id)
-        size = storage.upload_file(dest, remote, "text/csv; charset=utf-8")
+        size = prog.upload(storage, dest, remote, "text/csv; charset=utf-8", "Fichier plat")
         records.append(ss.FileRecord(remote, "csv_plat", rows, sha256_file(dest), size))
         notes["plat"] = {"produced": True, "rows": rows, "separator": ";",
                          "source": "utils.postprocess_reviews (format plat existant, format dérivé)"}
@@ -266,18 +279,23 @@ def _build_derived(conn, export_id: str, config: ExportConfig, storage: Storage,
 
 
 def upload_manifest_and_zip(export_id: str, config: ExportConfig, storage: Storage, workdir: Path,
-                            manifest: dict, built: BuiltOutputs) -> list[ss.FileRecord]:
+                            manifest: dict, built: BuiltOutputs, progress=None) -> list[ss.FileRecord]:
+    from bulk_export.progress import Progress
+
+    prog = progress or Progress()
     manifest_file = workdir / "manifest.json"
     manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     remote = manifest_path(export_id)
     records = [ss.FileRecord(remote, "manifest", None, sha256_file(manifest_file),
-                             storage.upload_file(manifest_file, remote, "application/json"))]
+                             prog.upload(storage, manifest_file, remote, "application/json", "Manifeste"))]
     if "zip" in config.output_formats:
         zip_file = workdir / "export_batches.zip"
-        write_zip(zip_file, built.batches, manifest_file, built.csv_file if "csv" in config.output_formats else None)
+        with prog.step("Archive ZIP : écriture"):
+            write_zip(zip_file, built.batches, manifest_file,
+                      built.csv_file if "csv" in config.output_formats else None)
         remote = zip_path(export_id)
         records.append(ss.FileRecord(remote, "zip", None, sha256_file(zip_file),
-                                     storage.upload_file(zip_file, remote, "application/zip")))
+                                     prog.upload(storage, zip_file, remote, "application/zip", "Archive ZIP")))
     return records
 
 
