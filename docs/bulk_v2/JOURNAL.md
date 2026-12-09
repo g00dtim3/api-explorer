@@ -683,3 +683,32 @@ attribute_Texture · attribute_Safety · attribute_Composition · categorie inte
   `normalize_batch`, dépôt `mvp_verbatim_import`) : colonnes acceptées, 0 rejet, `compass_id` identique au caractère
   près, catégories et photo vides. Auparavant, Compass refusait le fichier à cause de `Sampling`.
 - `pytest` : **322 réussis** avec la base de test.
+
+---
+
+## Correctif du 09/12/2026 — relancer une validation interrompue (gros export de 916 000 mentions)
+
+### Ce qui s'est passé
+Export `exp_20261209T162411Z_2063f8dd` (≈ 916 000 mentions, 37 lots, CSV complet de 597 Mo) :
+1. Première validation : les 37 lots sont envoyés, puis le CSV est refusé par Storage (`413 Maximum size exceeded`),
+   car la limite générale de taille était trop basse. L'utilisateur l'a montée à 10 Go.
+2. Nouvelle validation : Storage refuse de réécrire `batch_0001`, déjà envoyé (`409 The resource already exists`).
+   L'envoi par morceaux de Supabase ne remplace pas un fichier existant, malgré `x-upsert`. Côté Postgres de Supabase,
+   cela apparaît comme `duplicate key … idx_objects_current_version` (table interne de Storage, pas nos tables).
+3. Contournement manuel : suppression du dossier de l'export dans le bucket, puis « Valider ».
+
+### Corrections
+- `finalize.py` : avant chaque validation, les fichiers qu'une tentative précédente a pu laisser (lots, CSV, Excel,
+  plat, manifeste, ZIP) sont **supprimés automatiquement**. Plus de suppression à la main. Les mentions, elles, restent
+  en base.
+- `storage.py` : un refus 409 n'est plus réessayé en boucle. Le fichier existant est supprimé, puis l'envoi recommence
+  une fois. Un refus 413 donne un **message clair** : la taille du fichier, et où monter la limite (Storage → Settings
+  et, si définie, la limite du bucket).
+- Tests : un faux Supabase reproduit les refus 409 et 413 ; un test de bout en bout rejoue le scénario (413 au CSV,
+  puis nouvelle validation réussie sans intervention). Contre-épreuve : sans chaque correction, son test échoue.
+  `pytest` : **325 réussis**.
+
+### À retenir pour les gros exports
+- 916 000 mentions : au-delà des 500 000 visés. L'Excel reste sous la limite de 1 048 575 lignes ; au-delà, il n'est
+  pas produit, et la raison figure dans le manifeste.
+- Limite de taille de Storage : 10 Go (réglage de l'utilisateur du 09/12/2026), le bucket sans limite propre.

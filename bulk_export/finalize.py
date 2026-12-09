@@ -49,7 +49,9 @@ def finalize(conn, export_id: str, storage: Storage, adapter: PaginationAdapter,
     ss.add_event(conn, export_id, "INFO", "Validation : fabrication des fichiers et contrôles…")
     workdir = Path(tempfile.mkdtemp(prefix="bulk_export_", dir=workdir_root))
     try:
-        # Fichiers d'une validation précédente : remplacés (chemins identiques, envoi en écrasement).
+        # Fichiers laissés par une validation précédente (même interrompue) : supprimés d'abord, sinon Storage
+        # refuse de les réécrire (409). Ce sont nos fichiers dérivés : les mentions restent en base.
+        _remove_previous_outputs(conn, export_id, storage, row["unique_count"], config.batch_size)
         built = downloads.build_and_upload_data_files(conn, export_id, config, storage, workdir)
         ss.replace_files(conn, export_id, built.files, kinds=FINAL_KINDS)
         ss.add_event(conn, export_id, "INFO", f"{len(built.files)} fichier(s) envoyé(s) dans Storage. Relecture…")
@@ -103,6 +105,12 @@ def finalize(conn, export_id: str, storage: Storage, adapter: PaginationAdapter,
         return FinalizeResult(export_id, S.FAILED.value, False, message)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _remove_previous_outputs(conn, export_id: str, storage: Storage, unique_count: int, batch_size: int) -> None:
+    known = [f["path"] for f in ss.list_files(conn, export_id) if f["kind"] in FINAL_KINDS]
+    paths = list(dict.fromkeys(known + downloads.output_paths(export_id, unique_count, batch_size)))
+    storage.delete(paths)
 
 
 def _verify_uploaded(storage: Storage, records: list[ss.FileRecord]) -> None:

@@ -282,3 +282,35 @@ def test_formats_derives_non_demandes(pg_conn, connect, tmp_path):
     run_finalize(pg_conn, export_id, LocalStorage(tmp_path / "s"), FakePagedServer(pages))
     kinds = {f["kind"] for f in ss.list_files(pg_conn, export_id)}
     assert ss.get_export(pg_conn, export_id)["status"] == "COMPLETED" and not kinds & {"xlsx", "csv_plat"}
+
+
+class NoOverwriteStorage(LocalStorage):
+    """Comme Supabase Storage (constaté le 09/12/2026) : refuse de réécrire un fichier existant (409)."""
+
+    def upload_file(self, local_path, remote_path, content_type):
+        from bulk_export.storage import StorageConflict
+        if self._path(remote_path).exists():
+            raise StorageConflict(f"Envoi de {remote_path} : HTTP 409 — The resource already exists")
+        return super().upload_file(local_path, remote_path, content_type)
+
+
+def test_validation_relancee_apres_interruption_sans_suppression_manuelle(pg_conn, connect, tmp_path):
+    """Cas du 09/12/2026 : lots envoyés, puis CSV refusé (413) ; la nouvelle tentative doit réussir sans que
+    personne ne supprime le dossier à la main."""
+    from bulk_export.storage import StorageTooLarge
+
+    pages = fake_pages(total=8)
+    export_id = collect(pg_conn, connect, pages)
+
+    class TooSmallLimit(NoOverwriteStorage):
+        def upload_file(self, local_path, remote_path, content_type):
+            if remote_path.endswith("export_complete.csv"):
+                raise StorageTooLarge("HTTP 413 — le fichier dépasse la limite de taille de Supabase Storage.")
+            return super().upload_file(local_path, remote_path, content_type)
+
+    root = tmp_path / "s"
+    first = run_finalize(pg_conn, export_id, TooSmallLimit(root), FakePagedServer(pages))
+    assert not first.passed and ss.get_export(pg_conn, export_id)["status"] == "FAILED"
+    assert (root / export_id / "batches" / "batch_0001.jsonl.gz").exists()  # lots laissés par la 1re tentative
+    again = run_finalize(pg_conn, export_id, NoOverwriteStorage(root), FakePagedServer(pages))
+    assert again.passed and ss.get_export(pg_conn, export_id)["status"] == "COMPLETED"

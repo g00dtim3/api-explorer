@@ -31,10 +31,11 @@ class Resp:
 class FakeSupabase:
     """Sous-ensemble de l'API Storage : TUS (POST/PATCH/HEAD), GET authentifié, DELETE, sign."""
 
-    def __init__(self, fail_patch_at=None):
+    def __init__(self, fail_patch_at=None, size_limit=None):
         self.objects, self.uploads, self.calls = {}, {}, []
         self.fail_patch_at = set(fail_patch_at or [])
         self.patch_count = 0
+        self.size_limit = size_limit  # comme la limite « Upload file size limit » de Supabase
 
     def request(self, method, url, timeout=None, headers=None, data=None, json=None, stream=False):
         self.calls.append((method, url, dict(headers or {})))
@@ -42,6 +43,8 @@ class FakeSupabase:
         if method == "POST" and path == "/upload/resumable":
             meta = dict(item.split(" ") for item in headers["Upload-Metadata"].split(","))
             name = base64.b64decode(meta["objectName"]).decode()
+            if self.size_limit is not None and int(headers["Upload-Length"]) > self.size_limit:
+                return Resp(413, body=b'{"statusCode":"413","error":"Payload too large","message":"Maximum size exceeded"}')
             self.uploads["u1"] = {"name": name, "length": int(headers["Upload-Length"]), "data": b""}
             return Resp(201, {"Location": "https://fake.supabase.co/storage/v1/upload/resumable/u1"})
         if method == "PATCH":
@@ -50,6 +53,8 @@ class FakeSupabase:
             if self.patch_count in self.fail_patch_at:
                 up["data"] += data[: len(data) // 2]  # le serveur a reçu une partie, puis coupure
                 raise requests.ConnectionError("coupure simulée token=" + FAKE_KEY)
+            if up["name"] in self.objects:  # constaté le 09/12/2026 : pas de réécriture malgré x-upsert
+                return Resp(409, body=b'{"statusCode":"409","error":"Duplicate","message":"The resource already exists"}')
             assert int(headers["Upload-Offset"]) == len(up["data"]), "reprise au mauvais endroit"
             up["data"] += data
             if len(up["data"]) == up["length"]:
@@ -164,3 +169,28 @@ def test_cle_refusee_message_explicatif(tmp_path):
     with pytest.raises(StorageError) as info:
         storage(Refus()).upload_file(src, "a", "text/plain")
     assert "service_role" in str(info.value) and FAKE_KEY not in str(info.value)
+
+
+def test_fichier_deja_present_remplace(tmp_path):
+    """Cas du 09/12/2026 : batch_0001 laissé par une validation interrompue → 409. Il est supprimé puis renvoyé."""
+    fake = FakeSupabase()
+    fake.objects["exp/batches/batch_0001.jsonl.gz"] = b"ancienne version"
+    src = tmp_path / "f.bin"
+    src.write_bytes(b"nouvelle version du lot")
+    storage(fake).upload_file(src, "exp/batches/batch_0001.jsonl.gz", "application/gzip")
+    assert fake.objects["exp/batches/batch_0001.jsonl.gz"] == b"nouvelle version du lot"
+    assert any(m == "DELETE" for m, *_ in fake.calls)
+    assert sum(1 for m, *_ in fake.calls if m == "PATCH") <= 5  # pas d'essais inutiles en boucle
+
+
+def test_fichier_trop_gros_message_clair(tmp_path):
+    from bulk_export.storage import StorageTooLarge
+
+    fake = FakeSupabase(size_limit=10)
+    src = tmp_path / "f.csv"
+    src.write_bytes(b"x" * 2_500_000)
+    with pytest.raises(StorageTooLarge) as info:
+        storage(fake).upload_file(src, "exp/output/export_complete.csv", "text/csv")
+    message = str(info.value)
+    assert "2 Mo" in message and "Upload file size limit" in message and "Valider" in message
+    assert not any(m == "PATCH" for m, *_ in fake.calls)

@@ -56,6 +56,16 @@ def plat_path(export_id: str) -> str:
     return f"{export_id}/output/export_plat.csv"
 
 
+def output_paths(export_id: str, unique_count: int, batch_size: int) -> list[str]:
+    """Tous les chemins que la validation peut écrire pour cet export (lots, CSV, Excel, plat, manifeste, ZIP)."""
+    import math
+
+    batches = max(1, math.ceil(max(unique_count, 0) / batch_size))
+    return ([batch_path(export_id, i) for i in range(1, batches + 1)]
+            + [csv_path(export_id), xlsx_path(export_id), plat_path(export_id), manifest_path(export_id),
+               zip_path(export_id)])
+
+
 def zip_path(export_id: str) -> str:
     return f"{export_id}/output/export_batches.zip"
 

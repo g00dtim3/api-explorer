@@ -39,6 +39,14 @@ class StorageError(RuntimeError):
         super().__init__(mask(message))
 
 
+class StorageConflict(StorageError):
+    """409 : le fichier existe déjà dans Storage (ex. laissé par une validation interrompue)."""
+
+
+class StorageTooLarge(StorageError):
+    """413 : le fichier dépasse la limite de taille de Storage."""
+
+
 class Storage(Protocol):
     def upload_file(self, local_path: str | Path, remote_path: str, content_type: str) -> int: ...
     def iter_bytes(self, remote_path: str) -> Iterator[bytes]: ...
@@ -86,7 +94,7 @@ class SupabaseStorage:
             raise StorageError(f"Stockage injoignable ({type(exc).__name__}).") from None
 
     @staticmethod
-    def _check(resp: requests.Response, what: str, ok=(200, 201, 204)) -> None:
+    def _check(resp: requests.Response, what: str, ok=(200, 201, 204), size: int | None = None) -> None:
         if resp.status_code not in ok:
             body = (resp.content or b"")[:300].decode("utf-8", errors="replace")
             hint = ""
@@ -99,11 +107,30 @@ class SupabaseStorage:
                 hint = (" → La clé utilisée ne commence pas par eyJ : elle n'est pas envoyée comme jeton. Mettez la "
                         "clé « service_role » de l'onglet « Legacy API Keys » (elle commence par eyJ…) dans "
                         "supabase_service_key (ou BULK_EXPORT_SUPABASE_SERVICE_KEY en ligne de commande).")
+            if resp.status_code == 413:
+                taille = f"{size / 1_000_000:,.0f} Mo".replace(",", " ") if size is not None else "trop gros"
+                raise StorageTooLarge(
+                    f"{what} : HTTP 413 — le fichier ({taille}) dépasse la limite de taille de Supabase Storage. "
+                    "Montez « Upload file size limit » (Storage → Settings) et, si elle est définie, la limite du "
+                    "bucket (Edit bucket → Restrict file size), puis cliquez sur « Valider ».")
+            if resp.status_code == 409:
+                raise StorageConflict(f"{what} : HTTP 409 — {body}")
             raise StorageError(f"{what} : HTTP {resp.status_code} — {body}{hint}")
 
     # ─── Envoi reprenable (TUS) ──────────────────────────────────────────────
 
     def upload_file(self, local_path, remote_path: str, content_type: str) -> int:
+        """Envoie un fichier en remplaçant celui qui porte le même nom. Constaté le 09/12/2026 : l'envoi par
+        morceaux de Supabase refuse de réécrire un fichier existant (409) malgré « x-upsert ». Dans ce cas, le
+        fichier existant (le nôtre, d'une tentative précédente) est supprimé, puis l'envoi recommence une fois."""
+        try:
+            return self._upload_once(local_path, remote_path, content_type)
+        except StorageConflict:
+            logger.warning("%s existe déjà dans Storage : remplacé.", remote_path)
+            self.delete([remote_path])
+            return self._upload_once(local_path, remote_path, content_type)
+
+    def _upload_once(self, local_path, remote_path: str, content_type: str) -> int:
         size = os.path.getsize(local_path)
 
         def b64(text: str) -> str:
@@ -113,7 +140,7 @@ class SupabaseStorage:
                          f"contentType {b64(content_type)}", f"cacheControl {b64('3600')}"])
         create = self._request("POST", f"{self._base}/upload/resumable", headers=self._headers({
             "Tus-Resumable": "1.0.0", "Upload-Length": str(size), "Upload-Metadata": meta, "x-upsert": "true"}))
-        self._check(create, f"Création de l'envoi de {remote_path}", ok=(201,))
+        self._check(create, f"Création de l'envoi de {remote_path}", ok=(201,), size=size)
         location = create.headers.get("Location")
         if not location:
             raise StorageError(f"Envoi de {remote_path} : adresse d'envoi absente.")
@@ -129,9 +156,11 @@ class SupabaseStorage:
                     resp = self._request("PATCH", location, data=chunk, headers=self._headers({
                         "Tus-Resumable": "1.0.0", "Upload-Offset": str(offset),
                         "Content-Type": "application/offset+octet-stream"}))
-                    self._check(resp, f"Envoi de {remote_path}", ok=(204,))
+                    self._check(resp, f"Envoi de {remote_path}", ok=(204,), size=size)
                     offset = int(resp.headers.get("Upload-Offset", offset + len(chunk)))
                     failures = 0
+                except (StorageConflict, StorageTooLarge):
+                    raise  # réessayer ne changerait rien
                 except StorageError as exc:
                     failures += 1
                     if failures >= self._max_attempts:
