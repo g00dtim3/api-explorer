@@ -683,3 +683,64 @@ attribute_Texture · attribute_Safety · attribute_Composition · categorie inte
   `normalize_batch`, dépôt `mvp_verbatim_import`) : colonnes acceptées, 0 rejet, `compass_id` identique au caractère
   près, catégories et photo vides. Auparavant, Compass refusait le fichier à cause de `Sampling`.
 - `pytest` : **322 réussis** avec la base de test.
+
+---
+
+## Correctif du 09/12/2026 — relancer une validation interrompue (gros export de 916 000 mentions)
+
+### Ce qui s'est passé
+Export `exp_20261209T162411Z_2063f8dd` (≈ 916 000 mentions, 37 lots, CSV complet de 597 Mo) :
+1. Première validation : les 37 lots sont envoyés, puis le CSV est refusé par Storage (`413 Maximum size exceeded`),
+   car la limite générale de taille était trop basse. L'utilisateur l'a montée à 10 Go.
+2. Nouvelle validation : Storage refuse de réécrire `batch_0001`, déjà envoyé (`409 The resource already exists`).
+   L'envoi par morceaux de Supabase ne remplace pas un fichier existant, malgré `x-upsert`. Côté Postgres de Supabase,
+   cela apparaît comme `duplicate key … idx_objects_current_version` (table interne de Storage, pas nos tables).
+3. Contournement manuel : suppression du dossier de l'export dans le bucket, puis « Valider ».
+
+### Corrections
+- `finalize.py` : avant chaque validation, les fichiers qu'une tentative précédente a pu laisser (lots, CSV, Excel,
+  plat, manifeste, ZIP) sont **supprimés automatiquement**. Plus de suppression à la main. Les mentions, elles, restent
+  en base.
+- `storage.py` : un refus 409 n'est plus réessayé en boucle. Le fichier existant est supprimé, puis l'envoi recommence
+  une fois. Un refus 413 donne un **message clair** : la taille du fichier, et où monter la limite (Storage → Settings
+  et, si définie, la limite du bucket).
+- Tests : un faux Supabase reproduit les refus 409 et 413 ; un test de bout en bout rejoue le scénario (413 au CSV,
+  puis nouvelle validation réussie sans intervention). Contre-épreuve : sans chaque correction, son test échoue.
+  `pytest` : **325 réussis**.
+
+### À retenir pour les gros exports
+- 916 000 mentions : au-delà des 500 000 visés. L'Excel reste sous la limite de 1 048 575 lignes ; au-delà, il n'est
+  pas produit, et la raison figure dans le manifeste.
+- Limite de taille de Storage : 10 Go (réglage de l'utilisateur du 09/12/2026), le bucket sans limite propre.
+
+### Ajout (09/12/2026) : suivi de la fabrication des téléchargements
+Pendant la validation, le Monitor n'affichait qu'un message au début et un à la fin de l'envoi des fichiers. Désormais
+(`bulk_export/progress.py`), le journal de l'export indique, au fil de l'eau :
+- chaque étape d'écriture avec sa **durée réelle** (lots JSONL, CSV complet, Excel, fichier plat, ZIP) ;
+- chaque envoi dans Storage avec sa **taille et sa durée** (« Lot 12 / 37 envoyé (16 Mo, 4 s) », « CSV complet envoyé
+  (597 Mo, 2 min 10 s) ») ;
+- l'avancement des longues lectures toutes les 100 000 mentions (« Excel (lecture 2) : 400 000 / 916 000 mentions ») ;
+  l'Excel et le fichier plat lisent les mentions deux fois (colonnes, puis écriture) ;
+- la relecture lot par lot pour les contrôles, puis la **durée totale de la validation**.
+
+Les durées mesurées sur le prochain gros export remplaceront les estimations (25 à 50 min après le CSV pour
+916 000 mentions). Tests : `tests/test_progress.py` et l'ordre des messages dans une vraie validation.
+`pytest` : **330 réussis**.
+
+### Résultat (09/12/2026) : premier export de plus de 900 000 mentions validé
+`exp_20261209T162411Z_2063f8dd` — **Terminé (COMPLETED)**, validation du 09/12/2026 à 19:53:53 UTC.
+- Annoncées 916 761 · reçues 916 761 · uniques 916 761 · doublons 0 · rejetées 0 ; `/metrics` identique au début et à
+  la fin. Tous les contrôles réussis : intégrité et conservation des 37 lots relus ligne à ligne, CSV relu et comparé
+  cellule par cellule, cohérence des lots, du CSV, de l'Excel et du fichier plat.
+- Fichiers : 37 lots JSONL, CSV complet 597 Mo, Excel (916 761 lignes, sous la limite de 1 048 575), fichier plat,
+  manifeste, ZIP 307 Mo.
+
+**Premières durées réelles à ce volume** (heures d'arrivée dans Storage, heure de Paris) :
+| Étape | Durée |
+|---|---|
+| CSV complet (20:21:54) → Excel (20:36:20) : écriture et envoi de l'Excel | ≈ 14 min 30 s |
+| Excel → ZIP (20:55:47) : fichier plat, relecture et contrôles, manifeste, ZIP | ≈ 19 min 30 s |
+
+Bilan de la journée : deux blocages de Storage (limite de taille, puis refus de réécrire après interruption)
+contournés à la main, et corrigés durablement dans la pull request #7 (nettoyage automatique, messages clairs, suivi
+détaillé de la fabrication).
